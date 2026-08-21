@@ -3,7 +3,7 @@ import httpx
 
 # test parameters
 API_URL = "http://127.0.0.1:8000"
-SEAT_ID = 5
+SEAT_ID = 5     # change to any unlocked seat for testing 
 CONCURRENT_USERS = 200
 
 async def attempt_booking(client, user_id):
