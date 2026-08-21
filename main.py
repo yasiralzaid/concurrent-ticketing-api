@@ -2,10 +2,13 @@ from fastapi import FastAPI, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
+from sqlalchemy import update
 
 from database import get_db
 from models import Venue, Seat, Booking, BookingStatus
 import schemas
+from redis_client import get_redis, redis_db
+import uuid
 
 # initialize fastapi app
 app = FastAPI(
@@ -37,6 +40,34 @@ async def get_available_seats(venue_id: int, db: AsyncSession = Depends(get_db))
         
     return seats
 
+@app.post("/bookings/lock", response_model=dict)
+async def lock_seat(booking_data: schemas.BookingCreate, db: AsyncSession = Depends(get_db)):
+    # check if already locked in redis
+    lock_key = f"seat_lock:{booking_data.seat_id}"
+    is_locked = await redis_db.get(lock_key)
+    
+    if is_locked:
+        raise HTTPException(status_code=409, detail="seat is currently held by another user")
+        
+    # check if already booked in postgres
+    result = await db.execute(select(Seat).where(Seat.id == booking_data.seat_id))
+    seat = result.scalar_one_or_none()
+    
+    if not seat or not seat.is_available:
+        raise HTTPException(status_code=400, detail="seat is permanently booked")
+        
+    # create temporary hold token
+    hold_token = str(uuid.uuid4())
+    
+    # set lock in redis with 60 sec expiration
+    await redis_db.set(lock_key, hold_token, ex=60)
+    
+    return {
+        "message": "seat temporarily held for 60 seconds",
+        "seat_id": booking_data.seat_id,
+        "hold_token": hold_token
+    }
+
 @app.post("/bookings", response_model=schemas.BookingResponse)
 async def create_booking(booking_data: schemas.BookingCreate, db: AsyncSession = Depends(get_db)):
     # fetch seat by id
@@ -47,11 +78,28 @@ async def create_booking(booking_data: schemas.BookingCreate, db: AsyncSession =
     if not seat or not seat.is_available:
         raise HTTPException(status_code=400, detail="seat unavailable")
     
-    # create booking and update seat status
-    new_booking = Booking(seat_id=seat.id, status=BookingStatus.CONFIRMED)
-    seat.is_available = False
+    # capture current version for optimistic locking
+    current_version = seat.version
     
+    # attempt update only if version hasnt changed
+    update_stmt = (
+        update(Seat)
+        .where(Seat.id == seat.id, Seat.version == current_version)
+        .values(is_available=False, version=current_version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    
+    update_result = await db.execute(update_stmt)
+    
+    # if rowcount = 0, another transaction got there first
+    if update_result.rowcount == 0:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="seat was just booked by another user")
+    
+    # create booking record
+    new_booking = Booking(seat_id=seat.id, status=BookingStatus.CONFIRMED)
     db.add(new_booking)
+    
     await db.commit()
     await db.refresh(new_booking)
     
