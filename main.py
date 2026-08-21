@@ -41,7 +41,7 @@ async def get_available_seats(venue_id: int, db: AsyncSession = Depends(get_db))
     return seats
 
 @app.post("/bookings/lock", response_model=dict)
-async def lock_seat(booking_data: schemas.BookingCreate, db: AsyncSession = Depends(get_db)):
+async def lock_seat(booking_data: schemas.LockRequest, db: AsyncSession = Depends(get_db)):
     # check if already locked in redis
     lock_key = f"seat_lock:{booking_data.seat_id}"
     is_locked = await redis_db.get(lock_key)
@@ -70,18 +70,22 @@ async def lock_seat(booking_data: schemas.BookingCreate, db: AsyncSession = Depe
 
 @app.post("/bookings", response_model=schemas.BookingResponse)
 async def create_booking(booking_data: schemas.BookingCreate, db: AsyncSession = Depends(get_db)):
+    # verify hold token in redis
+    lock_key = f"seat_lock:{booking_data.seat_id}"
+    current_token = await redis_db.get(lock_key)
+    
+    if not current_token or current_token != booking_data.hold_token:
+        raise HTTPException(status_code=400, detail="invalid or expired hold token")
+
     # fetch seat by id
     result = await db.execute(select(Seat).where(Seat.id == booking_data.seat_id))
     seat = result.scalar_one_or_none()
     
-    # validate seat exists and is available
     if not seat or not seat.is_available:
         raise HTTPException(status_code=400, detail="seat unavailable")
     
-    # capture current version for optimistic locking
+    # optimistic locking update
     current_version = seat.version
-    
-    # attempt update only if version hasnt changed
     update_stmt = (
         update(Seat)
         .where(Seat.id == seat.id, Seat.version == current_version)
@@ -91,7 +95,6 @@ async def create_booking(booking_data: schemas.BookingCreate, db: AsyncSession =
     
     update_result = await db.execute(update_stmt)
     
-    # if rowcount = 0, another transaction got there first
     if update_result.rowcount == 0:
         await db.rollback()
         raise HTTPException(status_code=409, detail="seat was just booked by another user")
@@ -102,5 +105,8 @@ async def create_booking(booking_data: schemas.BookingCreate, db: AsyncSession =
     
     await db.commit()
     await db.refresh(new_booking)
+    
+    # clean up redis lock early so it doesn't clutter memory
+    await redis_db.delete(lock_key)
     
     return new_booking

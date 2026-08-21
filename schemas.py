@@ -18,8 +18,12 @@ class VenueResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+class LockRequest(BaseModel):
+    seat_id: int
+
 class BookingCreate(BaseModel):
     seat_id: int
+    hold_token: str
 
 class BookingResponse(BaseModel):
     id: int
